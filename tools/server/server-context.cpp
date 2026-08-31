@@ -223,9 +223,10 @@ struct server_slot {
     int64_t t_last_used = -1;
 
     // generation props
-    int32_t n_ctx   = 0;  // context size per slot
-    int32_t n_keep  = 0;
-    int32_t i_batch = -1;
+    int32_t n_ctx      = 0;  // target context size per slot
+    int32_t n_ctx_spec = 0;  // draft-context limit; 0 when speculative decoding is disabled
+    int32_t n_keep     = 0;
+    int32_t i_batch    = -1;
 
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
@@ -335,7 +336,7 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
-        if (can_speculate()) {
+        if (spec) {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
@@ -424,7 +425,7 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return !!spec;
+        return spec && (n_ctx_spec <= 0 || prompt.n_tokens() + 2 < n_ctx_spec);
     }
 
     void add_token(const completion_token_output & token) {
@@ -447,6 +448,9 @@ struct server_slot {
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        if (n_ctx_spec > 0) {
+            n_draft_max = std::min(n_draft_max, n_ctx_spec - prompt.n_tokens() - 2);
+        }
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -1251,13 +1255,14 @@ private:
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
-            slot.spec    = spec.get();
-            slot.n_ctx   = n_ctx_slot;
+            slot.spec       = spec.get();
+            slot.n_ctx      = n_ctx_slot;
+            slot.n_ctx_spec = ctx_dft ? llama_n_ctx_seq(ctx_dft) : 0;
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
-            SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
+            SLT_TRC(slot, "new slot, n_ctx = %d, n_ctx_spec = %d\n", slot.n_ctx, slot.n_ctx_spec);
 
             slot.callback_on_release = [this](int id_slot) {
                 queue_tasks.pop_deferred_task(id_slot);

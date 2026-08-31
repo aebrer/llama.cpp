@@ -37,10 +37,16 @@ static void test(void) {
     {
         common_params base;
         base.n_parallel = 4;
+        base.n_ctx = 131072;
+        base.n_ubatch = 512;
         base.n_outputs_max_per_seq = 8;
         base.kv_stream_stage_mib = 64;
+        base.speculative.draft.n_ctx = 40960;
+        base.speculative.draft.n_ubatch = 128;
 
         const auto draft = common_base_params_to_speculative(base);
+        assert(draft.n_ctx == 40960);
+        assert(draft.n_ubatch == 128);
         assert(draft.n_outputs_max == 4);
         assert(draft.n_outputs_max_per_seq == 1);
         assert(draft.kv_stream_stage_mib == 0);
@@ -210,6 +216,11 @@ static void test(void) {
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
+
+    argv = {"binary_name", "--spec-draft-ctx-size", "40960", "--spec-draft-ubatch-size", "128"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert(params.speculative.draft.n_ctx == 40960);
+    assert(params.speculative.draft.n_ubatch == 128);
 
     argv = {"binary_name", "-lm", "none"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));

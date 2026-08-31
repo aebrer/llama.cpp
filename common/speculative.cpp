@@ -1429,6 +1429,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
+        // The draft context may intentionally be shorter than the target. Keep it
+        // synchronized through its final position, then stop feeding it while the
+        // target continues with the full context. Prompt ubatches are sequential,
+        // so a crossing batch can be handled as one bounded prefix.
+        if (batch_in.pos != nullptr) {
+            const int32_t n_ctx_dft = llama_n_ctx_seq(params.ctx_dft);
+            int32_t n_allowed = 0;
+            while (n_allowed < batch_in.n_tokens && batch_in.pos[n_allowed] < n_ctx_dft) {
+                ++n_allowed;
+            }
+            if (n_allowed == 0) {
+                return true;
+            }
+            if (n_allowed < batch_in.n_tokens) {
+                llama_batch prefix = batch_in;
+                prefix.n_tokens = n_allowed;
+                return process(prefix);
+            }
+        }
+
         // TODO: how to make it work with vision tokens?
         if (batch_in.token == nullptr || batch_in.embd != nullptr) {
             return true;
@@ -2325,6 +2345,13 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
             result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
         }
+    }
+
+    if (params_spec.n_ctx > 0 && (result.n_ctx == 0 || params_spec.n_ctx < result.n_ctx)) {
+        result.n_ctx = params_spec.n_ctx;
+    }
+    if (params_spec.n_ubatch > 0 && params_spec.n_ubatch < result.n_ubatch) {
+        result.n_ubatch = params_spec.n_ubatch;
     }
 
     result.cache_type_k  = params_spec.cache_type_k;
