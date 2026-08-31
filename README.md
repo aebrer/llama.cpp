@@ -36,6 +36,28 @@ maximum context, 1,058-1,087 vision prompt tok/s, and 514-516 MiB steady-state
 free VRAM. This remains research code pending broader lifecycle tests and
 upstream-ready commit isolation.
 
+### Lineage and acknowledgements
+
+PhaseLend is not a from-scratch llama.cpp implementation. It depends directly
+on two pieces of prior community work:
+
+- **Raymond Huang (`RaymondHuang210129`, Reddit `u/raymondh210129`)** created
+  the [adaptive-KV streaming fork](https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming)
+  that provides PhaseLend's host-canonical KV cache, bounded CUDA stage, and
+  adaptive residency/streaming runtime. Raymond introduced it in
+  [Breaking VRAM Barrier: Qwen 3.8 27B at 262K Context with Adaptive KV-Cache Streaming on a 16GB VRAM GPU](https://www.reddit.com/r/LocalLLM/comments/1w0impd/breaking_vram_barrier_qwen_38_27b_at_262k_context/).
+- **`u/ea_man`** created the
+  [Compact Rollback MTP patch](https://www.reddit.com/r/LocalLLaMA/comments/1w3jp8j/compact_rollback_mtp_a_mtp_version_for_qwen/),
+  which supplied the recurrent-state rollback design and an adaptive-MTP
+  implementation derived from
+  [Laurent Zuijdwijk's llama.cpp branch](https://github.com/LaurentZuijdwijk/llama.cpp).
+
+PhaseLend adds independently bounded draft context and safe cutoff handling,
+media-embedding reuse, streamed projector execution, and reversible lending of
+Raymond's adaptive-KV stage around vision encoding. Without Raymond's adaptive
+KV foundation and `u/ea_man`'s compact rollback work, this route would not have
+been possible.
+
 > [!WARNING]
 > PhaseLend is currently validated only on the RTX 5080 CUDA system above, with
 > the Enginetown Gambit quant, BF16 projector, Q8_0 K/Q4_0 V target cache,
