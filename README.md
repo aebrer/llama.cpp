@@ -24,14 +24,26 @@ and a process-local exact media-embedding cache. The relevant server options are
 `--spec-draft-ctx-size`, `--spec-draft-ubatch-size`, `--spec-mtp-cr-depth`, and
 `--spec-draft-adaptive`.
 
-The deployed 16 GB CUDA route uses a 125K adaptive-KV target, 40K MTP context,
-and 1,056 MiB stage. It measured 75.38 tok/s generation at 40K, 11.31 tok/s at
+The PhaseLend measurements used an NVIDIA GeForce RTX 5080 with 16 GB VRAM,
+an AMD Ryzen 7 7800X3D, and 128 GB system RAM. The model is
+[enginetown/Qwen3.8-27B-Calibrated](https://huggingface.co/enginetown/Qwen3.8-27B-Calibrated)'s
+Gambit GGUF: a 12.54 GiB, 3.94 true-BPW mixed IQ-family quant calibrated from
+Unsloth's Q8_0 release. Vision uses the 887.99 MiB BF16 Qwen3.8 projector.
+
+The deployed route uses a 125K adaptive-KV target, 40K MTP context, and
+1,056 MiB stage. It measured 75.38 tok/s generation at 40K, 11.31 tok/s at
 maximum context, 1,058-1,087 vision prompt tok/s, and 514-516 MiB steady-state
 free VRAM. This remains research code pending broader lifecycle tests and
 upstream-ready commit isolation.
 
 > [!WARNING]
-> This is research code tailored to our current NVIDIA CUDA configuration: an RTX 5070 Ti with 16 GB VRAM, `unsloth/Qwen3.8-27B-GGUF` `UD-Q3_K_XL`, a 262144-token context, Flash Attention, a Q8_0 K cache, a Q4_0 V cache, and one server slot. Other models, KV cache quantization combinations, parallel slots, and non-CUDA backends are not yet supported or validated. Expanding model and KV quantization support is follow-up work.
+> PhaseLend is currently validated only on the RTX 5080 CUDA system above, with
+> the Enginetown Gambit quant, BF16 projector, Q8_0 K/Q4_0 V target cache,
+> Q4_0/Q4_0 draft cache, Flash Attention, and one server slot. Other models,
+> cache combinations, parallel slots, accelerators, and non-CUDA backends are
+> not yet validated. The parent adaptive-KV fork's original RTX 5070 Ti / Unsloth
+> UD-Q3_K_XL experiments are separate from the PhaseLend measurements reported
+> here.
 
 ## Build the modified server
 
@@ -43,25 +55,46 @@ cmake -S . -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON -DCMAKE_BUILD_TY
 
 The executable is created at `build/bin/llama-server`.
 
-Example using the tested cache configuration:
+Example using the tested PhaseLend configuration:
 
 ```bash
 ./build/bin/llama-server \
-  --model /path/to/model.gguf \
-  --ctx-size 262144 \
-  -fa on \
-  -ctk q8_0 \
-  -ctv q4_0 \
-  -ngl all \
-  -np 1 \
-  --kv-stream-stage-mib 2304
+  --model /path/to/Qwen3.8-27B-Gambit.gguf \
+  --mmproj /path/to/mmproj-BF16.gguf \
+  --ctx-size 125000 \
+  --parallel 1 \
+  --batch-size 256 \
+  --ubatch-size 256 \
+  --threads 8 \
+  --threads-batch 8 \
+  --flash-attn on \
+  --cache-type-k q8_0 \
+  --cache-type-v q4_0 \
+  --n-gpu-layers all \
+  --fit off \
+  --kv-stream-stage-mib 1056 \
+  --spec-type draft-mtp \
+  --spec-draft-ctx-size 40960 \
+  --spec-draft-ubatch-size 64 \
+  --spec-draft-n-max 5 \
+  --spec-draft-p-min 0.75 \
+  --spec-draft-adaptive \
+  --spec-draft-type-k q4_0 \
+  --spec-draft-type-v q4_0 \
+  --spec-mtp-cr-depth 1 \
+  --mmproj-stream-weights \
+  --mtmd-embedding-cache-mib 512
 ```
 
 The best value for `--kv-stream-stage-mib` depends on the model, context capacity, GPU, and other VRAM consumers. Start conservatively and increase it while checking startup and peak VRAM use.
 
 ### Optional Unified Memory for model weights
 
-Adaptive KV streaming works with or without Unified Memory. Leave `GGML_CUDA_ENABLE_UNIFIED_MEMORY` unset for ordinary CUDA device allocations. To make GPU-offloaded model buffers CUDA managed allocations, launch the same server with the environment variable enabled:
+Adaptive KV streaming works with or without Unified Memory. PhaseLend's
+reported measurements did **not** enable it. Leave
+`GGML_CUDA_ENABLE_UNIFIED_MEMORY` unset for ordinary CUDA device allocations.
+To make GPU-offloaded model buffers CUDA managed allocations, launch a server
+with the environment variable enabled:
 
 ```bash
 GGML_CUDA_ENABLE_UNIFIED_MEMORY=1 \
