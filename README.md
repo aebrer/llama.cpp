@@ -7,6 +7,29 @@ With `--kv-stream-stage-mib N`, the authoritative KV tensors are stored in pinne
 Detailed project story, design, implementation, and benchmark results are in
 [Running Qwen 27B on 16G VRAM with Full Context Length: Building Adaptive KV Cache Streaming for llama.cpp](https://medium.com/@raymond860909/running-qwen-27b-on-16g-vram-with-full-context-length-building-adaptive-kv-cache-streaming-for-bf1e819116e9).
 
+## PhaseLend experimental extensions
+
+**PhaseLend** is the working name for the state-preserving GPU memory
+multiplexing design on the `experiment/vision-phase-multiplex` branch. Its core
+mechanism is **reversible KV-stage lending**: before an uncached multimodal
+encode, the server synchronizes and suspends the adaptive-KV CUDA staging
+runtime, streams host-resident projector weights through bounded CUDA scheduler
+buffers, then recreates the KV stage so the same language-model request can
+continue.
+
+The branch combines this mechanism with an independently bounded MTP context,
+compact recurrent rollback, adaptive draft length, automatic speculation cutoff,
+and a process-local exact media-embedding cache. The relevant server options are
+`--mmproj-stream-weights`, `--mtmd-embedding-cache-mib`,
+`--spec-draft-ctx-size`, `--spec-draft-ubatch-size`, `--spec-mtp-cr-depth`, and
+`--spec-draft-adaptive`.
+
+The deployed 16 GB CUDA route uses a 125K adaptive-KV target, 40K MTP context,
+and 1,056 MiB stage. It measured 75.38 tok/s generation at 40K, 11.31 tok/s at
+maximum context, 1,058-1,087 vision prompt tok/s, and 514-516 MiB steady-state
+free VRAM. This remains research code pending broader lifecycle tests and
+upstream-ready commit isolation.
+
 > [!WARNING]
 > This is research code tailored to our current NVIDIA CUDA configuration: an RTX 5070 Ti with 16 GB VRAM, `unsloth/Qwen3.8-27B-GGUF` `UD-Q3_K_XL`, a 262144-token context, Flash Attention, a Q8_0 K cache, a Q4_0 V cache, and one server slot. Other models, KV cache quantization combinations, parallel slots, and non-CUDA backends are not yet supported or validated. Expanding model and KV quantization support is follow-up work.
 
