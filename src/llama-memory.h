@@ -119,6 +119,11 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // Temporarily release and restore an adaptive-KV device staging pool.
+    // Memory implementations without such a pool return false.
+    virtual bool kv_stream_suspend() { return false; }
+    virtual bool kv_stream_resume() { return false; }
+
     // Exact backend-buffer sizes needed to keep one sequence-state checkpoint
     // per configured sequence. Memory types without device checkpoint data
     // return an empty map.

@@ -235,6 +235,13 @@ static void test(void) {
 
         argv = {"binary_name", "--mtmd-embedding-cache-mib=-1"};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_server, LLAMA_EXAMPLE_SERVER));
+
+        argv = {"binary_name", "--mmproj-stream-weights"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_server, LLAMA_EXAMPLE_SERVER));
+        assert(params_server.mmproj_stream_weights);
+
+        common_params params_mtmd;
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtmd, LLAMA_EXAMPLE_MTMD));
     }
 
     {

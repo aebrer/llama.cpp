@@ -242,6 +242,7 @@ llama_kv_cache::llama_kv_cache(
                     using runtime_free_fn_t = void (*)(void *);
                     using buffer_type_fn_t = ggml_backend_buffer_type_t (*)(void *);
                     using feedback_fn_t = kv_stream_runtime_owner::feedback_fn_t;
+                    using lifecycle_fn_t = kv_stream_runtime_owner::lifecycle_fn_t;
                     using repartition_fn_t = kv_stream_runtime_owner::repartition_fn_t;
                     using decode_layout_fn_t = kv_stream_runtime_owner::decode_layout_fn_t;
                     using mark_dirty_rows_fn_t = kv_stream_runtime_owner::mark_dirty_rows_fn_t;
@@ -254,6 +255,10 @@ llama_kv_cache::llama_kv_cache(
                         reg, "ggml_backend_cuda_kv_stream_buffer_type");
                     auto * feedback_fn = (feedback_fn_t) ggml_backend_reg_get_proc_address(
                         reg, "ggml_backend_cuda_kv_stream_feedback");
+                    auto * suspend_fn = (lifecycle_fn_t) ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_cuda_kv_stream_runtime_suspend");
+                    auto * resume_fn = (lifecycle_fn_t) ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_cuda_kv_stream_runtime_resume");
                     auto * repartition_fn = (repartition_fn_t) ggml_backend_reg_get_proc_address(
                         reg, "ggml_backend_cuda_kv_stream_repartition");
                     auto * decode_layout_fn = (decode_layout_fn_t) ggml_backend_reg_get_proc_address(
@@ -263,6 +268,7 @@ llama_kv_cache::llama_kv_cache(
 
                     if (runtime_new_fn == nullptr || runtime_free_fn == nullptr ||
                             buffer_type_fn == nullptr || feedback_fn == nullptr ||
+                            suspend_fn == nullptr || resume_fn == nullptr ||
                             repartition_fn == nullptr || decode_layout_fn == nullptr ||
                             mark_dirty_rows_fn == nullptr) {
                         throw std::runtime_error("block KV streaming requires the CUDA backend");
@@ -275,6 +281,8 @@ llama_kv_cache::llama_kv_cache(
                         dev, kv_stream_stage_bytes, page_bytes, kv_stream_layer_count);
                     kv_stream_runtime.free_fn = runtime_free_fn;
                     kv_stream_runtime.feedback_fn = feedback_fn;
+                    kv_stream_runtime.suspend_fn = suspend_fn;
+                    kv_stream_runtime.resume_fn = resume_fn;
                     kv_stream_runtime.repartition_fn = repartition_fn;
                     kv_stream_runtime.decode_layout_fn = decode_layout_fn;
                     kv_stream_runtime.mark_dirty_rows_fn = mark_dirty_rows_fn;
@@ -783,6 +791,23 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     }
 
     return ret;
+}
+
+bool llama_kv_cache::kv_stream_suspend() {
+    return kv_stream_runtime.runtime != nullptr && kv_stream_runtime.suspend_fn != nullptr &&
+        kv_stream_runtime.suspend_fn(kv_stream_runtime.runtime);
+}
+
+bool llama_kv_cache::kv_stream_resume() {
+    if (kv_stream_runtime.runtime == nullptr || kv_stream_runtime.resume_fn == nullptr ||
+            !kv_stream_runtime.resume_fn(kv_stream_runtime.runtime)) {
+        return false;
+    }
+    kv_stream_runtime.previous_deadline_samples = 0;
+    kv_stream_runtime.previous_deadline_misses = 0;
+    kv_stream_runtime.decode_layout_pages = UINT32_MAX;
+    kv_stream_runtime.evaluations_since_repartition = UINT32_MAX;
+    return true;
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(

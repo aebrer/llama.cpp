@@ -1414,6 +1414,7 @@ struct ggml_backend_cuda_kv_stream_runtime {
     uint64_t staged_set_rows = 0;
     uint64_t staged_set_rows_bytes = 0;
     uint64_t generation = 0;
+    bool suspended = false;
 
     std::atomic<uint32_t> references{1};
     ggml_backend_buffer_type buffer_type{};
@@ -1433,7 +1434,9 @@ static void ggml_backend_cuda_kv_stream_runtime_release(
     ggml_cuda_set_device(runtime->device);
     ggml_cuda_kv_stream_transfer_ring_free(runtime->transfer_ring);
     ggml_cuda_kv_stream_resident_cache_free(runtime->resident_cache);
-    CUDA_CHECK(cudaFree(runtime->stage_data));
+    if (runtime->stage_data != nullptr) {
+        CUDA_CHECK(cudaFree(runtime->stage_data));
+    }
     delete runtime;
 }
 
@@ -1620,6 +1623,73 @@ ggml_backend_cuda_kv_stream_runtime_t ggml_backend_cuda_kv_stream_runtime_new(
 
 void ggml_backend_cuda_kv_stream_runtime_free(ggml_backend_cuda_kv_stream_runtime_t runtime) {
     ggml_backend_cuda_kv_stream_runtime_release(runtime);
+}
+
+bool ggml_backend_cuda_kv_stream_runtime_suspend(ggml_backend_cuda_kv_stream_runtime_t runtime) {
+    if (runtime == nullptr) {
+        return false;
+    }
+    if (runtime->suspended) {
+        return true;
+    }
+
+    ggml_cuda_set_device(runtime->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ggml_cuda_kv_stream_transfer_ring_free(runtime->transfer_ring);
+    ggml_cuda_kv_stream_resident_cache_free(runtime->resident_cache);
+    runtime->transfer_ring = nullptr;
+    runtime->resident_cache = nullptr;
+    CUDA_CHECK(cudaFree(runtime->stage_data));
+    runtime->stage_data = nullptr;
+    runtime->suspended = true;
+    ++runtime->generation;
+    return true;
+}
+
+bool ggml_backend_cuda_kv_stream_runtime_resume(ggml_backend_cuda_kv_stream_runtime_t runtime) {
+    if (runtime == nullptr) {
+        return false;
+    }
+    if (!runtime->suspended) {
+        return true;
+    }
+
+    ggml_cuda_set_device(runtime->device);
+    if (cudaMalloc(&runtime->stage_data, runtime->pool_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        runtime->stage_data = nullptr;
+        return false;
+    }
+
+    const size_t scratch_bytes = runtime->stage_bytes*runtime->stage_slots;
+    runtime->resident_cache = ggml_cuda_kv_stream_resident_cache_new(
+        runtime->stage_data, runtime->pool_bytes, scratch_bytes, runtime->stage_bytes,
+        runtime->resident_layer_count, 256);
+    const size_t ring_capacity = runtime->pool_bytes/runtime->stage_bytes;
+    if (runtime->resident_cache == nullptr || ring_capacity == 0 || ring_capacity > UINT32_MAX) {
+        ggml_cuda_kv_stream_resident_cache_free(runtime->resident_cache);
+        runtime->resident_cache = nullptr;
+        CUDA_CHECK(cudaFree(runtime->stage_data));
+        runtime->stage_data = nullptr;
+        return false;
+    }
+
+    runtime->transfer_ring = ggml_cuda_kv_stream_transfer_ring_new(
+        runtime->stage_data, runtime->stage_bytes, uint32_t(ring_capacity));
+    if (runtime->transfer_ring == nullptr || !ggml_cuda_kv_stream_transfer_ring_set_active_slots(
+            runtime->transfer_ring, runtime->stage_slots)) {
+        ggml_cuda_kv_stream_transfer_ring_free(runtime->transfer_ring);
+        runtime->transfer_ring = nullptr;
+        ggml_cuda_kv_stream_resident_cache_free(runtime->resident_cache);
+        runtime->resident_cache = nullptr;
+        CUDA_CHECK(cudaFree(runtime->stage_data));
+        runtime->stage_data = nullptr;
+        return false;
+    }
+
+    runtime->suspended = false;
+    ++runtime->generation;
+    return true;
 }
 
 ggml_backend_buffer_type_t ggml_backend_cuda_kv_stream_buffer_type(
@@ -6222,6 +6292,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_kv_stream_runtime_free") == 0) {
         return (void *) +[](void * runtime) {
             ggml_backend_cuda_kv_stream_runtime_free(
+                static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime));
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_stream_runtime_suspend") == 0) {
+        return (void *) +[](void * runtime) -> bool {
+            return ggml_backend_cuda_kv_stream_runtime_suspend(
+                static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime));
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_stream_runtime_resume") == 0) {
+        return (void *) +[](void * runtime) -> bool {
+            return ggml_backend_cuda_kv_stream_runtime_resume(
                 static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime));
         };
     }

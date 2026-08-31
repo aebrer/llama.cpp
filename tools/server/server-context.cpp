@@ -785,6 +785,7 @@ static int process_mtmd_chunk(
         const server_slot & slot,
         mtmd::batch_ptr & mbatch,
         server_media_embedding_cache * cache,
+        bool loan_kv_stage,
         size_t idx,
         size_t & n_tokens_out) {
     GGML_ASSERT(slot.mctx);
@@ -891,7 +892,21 @@ static int process_mtmd_chunk(
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    bool stage_suspended = false;
+    if (loan_kv_stage) {
+        stage_suspended = llama_kv_stream_suspend(slot.ctx_tgt);
+        if (!stage_suspended) {
+            SLT_ERR(slot, "%s", "failed to suspend adaptive-KV stage for streamed media encode\n");
+            return -1;
+        }
+    }
+
     res = mtmd_batch_encode(mbatch.get());
+
+    if (stage_suspended && !llama_kv_stream_resume(slot.ctx_tgt)) {
+        SLT_ERR(slot, "%s", "failed to restore adaptive-KV stage after streamed media encode\n");
+        GGML_ABORT("adaptive-KV stage restoration failed; target context is unusable");
+    }
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -1109,8 +1124,9 @@ private:
         std::string & mmproj_path = params_base.mmproj.path;
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
-            mparams.print_timings    = false;
+            mparams.use_gpu           = params_base.mmproj_use_gpu;
+            mparams.stream_gpu_weights = params_base.mmproj_stream_weights;
+            mparams.print_timings     = false;
             mparams.n_threads        = params_base.cpuparams.n_threads;
             mparams.flash_attn_type  = params_base.flash_attn_type;
             mparams.warmup           = params_base.warmup;
@@ -3623,7 +3639,9 @@ private:
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
                             res = process_mtmd_chunk(
-                                slot, slot.mbatch, &media_embedding_cache, cur_token_idx, n_tokens_out);
+                                slot, slot.mbatch, &media_embedding_cache,
+                                params_base.mmproj_stream_weights && params_base.kv_stream_stage_mib > 0,
+                                cur_token_idx, n_tokens_out);
                         });
 
                         if (res != 0) {

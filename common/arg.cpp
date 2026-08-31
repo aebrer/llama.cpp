@@ -2609,6 +2609,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
+        {"--mmproj-stream-weights"},
+        {"--no-mmproj-stream-weights"},
+        string_format("keep multimodal weights in host memory while executing supported operators on GPU (default: %s)", params.mmproj_stream_weights ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_stream_weights = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_STREAM_WEIGHTS"));
+    add_opt(common_arg(
         {"--image", "--audio", "--video"}, "FILE",
         "path to an image, audio, or video file. use with multimodal models, use comma-separated values for multiple files\n",
         [](common_params & params, const std::string & value) {

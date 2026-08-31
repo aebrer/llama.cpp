@@ -3891,6 +3891,18 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     return ctx->get_memory();
 }
 
+bool llama_kv_stream_suspend(struct llama_context * ctx) {
+    if (!ctx || !ctx->get_memory()) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->get_memory()->kv_stream_suspend();
+}
+
+bool llama_kv_stream_resume(struct llama_context * ctx) {
+    return ctx && ctx->get_memory() && ctx->get_memory()->kv_stream_resume();
+}
+
 float * llama_get_embeddings_nextn(llama_context * ctx) {
     ctx->synchronize();
 

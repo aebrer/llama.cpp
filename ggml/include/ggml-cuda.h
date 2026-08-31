@@ -72,6 +72,10 @@ GGML_BACKEND_API ggml_backend_cuda_kv_stream_runtime_t ggml_backend_cuda_kv_stre
     struct ggml_backend_cuda_kv_stream_params params);
 GGML_BACKEND_API void ggml_backend_cuda_kv_stream_runtime_free(
     ggml_backend_cuda_kv_stream_runtime_t runtime);
+GGML_BACKEND_API bool ggml_backend_cuda_kv_stream_runtime_suspend(
+    ggml_backend_cuda_kv_stream_runtime_t runtime);
+GGML_BACKEND_API bool ggml_backend_cuda_kv_stream_runtime_resume(
+    ggml_backend_cuda_kv_stream_runtime_t runtime);
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_kv_stream_buffer_type(
     ggml_backend_cuda_kv_stream_runtime_t runtime);
 GGML_BACKEND_API size_t ggml_backend_cuda_kv_stream_stage_bytes(

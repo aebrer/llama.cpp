@@ -173,6 +173,70 @@ struct clip_ctx {
     std::map<ggml_backend_dev_t, size_t> mem_compute;
 
     bool support_batch = false;
+    bool stream_gpu_weights = false;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
+
+    bool init_accelerated_backend() {
+        auto * backend_name = std::getenv("MTMD_BACKEND_DEVICE");
+        if (backend_name != nullptr) {
+            backend = ggml_backend_init_by_name(backend_name, nullptr);
+            if (!backend) {
+                LOG_WRN("%s: Warning: Failed to initialize \"%s\" backend, falling back to default GPU backend\n", __func__, backend_name);
+            }
+        }
+        if (!backend) {
+            backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+            backend = backend ? backend : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+        }
+        return backend != nullptr;
+    }
+
+    void rebuild_backend_list() {
+        backend_ptrs.clear();
+        backend_buft.clear();
+        if (backend != nullptr && backend != backend_cpu) {
+            backend_ptrs.push_back(backend);
+            backend_buft.push_back(ggml_backend_get_default_buffer_type(backend));
+        }
+        backend_ptrs.push_back(backend_cpu);
+        backend_buft.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
+    }
+
+    void reset_scheduler() {
+        sched.reset(
+            ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
+        );
+        if (cb_eval != nullptr) {
+            ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+        }
+    }
+
+    bool ensure_stream_backend() {
+        if (!stream_gpu_weights || (backend != nullptr && backend != backend_cpu)) {
+            return true;
+        }
+        backend = nullptr;
+        if (!init_accelerated_backend()) {
+            backend = backend_cpu;
+            return false;
+        }
+        LOG_INF("%s: CLIP activating %s backend for streamed encode\n", __func__, ggml_backend_name(backend));
+        rebuild_backend_list();
+        reset_scheduler();
+        return true;
+    }
+
+    void release_stream_backend() {
+        if (!stream_gpu_weights || backend == nullptr || backend == backend_cpu) {
+            return;
+        }
+        sched.reset();
+        ggml_backend_free(backend);
+        backend = backend_cpu;
+        rebuild_backend_list();
+        is_allocated = false;
+    }
 
     // for audio gen, reseeded only when the caller asks for another seed
     std::mt19937 rng{std::random_device{}()};
@@ -181,28 +245,25 @@ struct clip_ctx {
     clip_ctx(clip_context_params & ctx_params) {
         flash_attn_type = ctx_params.flash_attn_type;
         no_alloc = ctx_params.no_alloc;
+        stream_gpu_weights = ctx_params.stream_gpu_weights;
+        cb_eval = ctx_params.cb_eval;
+        cb_eval_user_data = ctx_params.cb_eval_user_data;
+        if (stream_gpu_weights && !ctx_params.use_gpu) {
+            throw std::runtime_error("streamed multimodal weights require GPU offload");
+        }
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
         }
         if (ctx_params.use_gpu) {
-            auto * backend_name = std::getenv("MTMD_BACKEND_DEVICE");
-            if (backend_name != nullptr) {
-                backend = ggml_backend_init_by_name(backend_name, nullptr);
-                if (!backend) {
-                    LOG_WRN("%s: Warning: Failed to initialize \"%s\" backend, falling back to default GPU backend\n", __func__, backend_name);
-                }
-            }
-            if (!backend) {
-                backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-                backend = backend ? backend : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
-            }
+            (void) init_accelerated_backend();
+        }
+        if (stream_gpu_weights && backend == nullptr) {
+            throw std::runtime_error("failed to initialize accelerator backend for streamed multimodal weights");
         }
 
         if (backend) {
             LOG_INF("%s: CLIP using %s backend\n", __func__, ggml_backend_name(backend));
-            backend_ptrs.push_back(backend);
-            backend_buft.push_back(ggml_backend_get_default_buffer_type(backend));
         } else {
             backend = backend_cpu;
             LOG_INF("%s: CLIP using CPU backend\n", __func__);
@@ -215,25 +276,18 @@ struct clip_ctx {
             model.hparams.custom_image_max_tokens = ctx_params.image_max_tokens;
         }
 
-        backend_ptrs.push_back(backend_cpu);
-        backend_buft.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
-
-        sched.reset(
-            ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
-        );
-
-        if (ctx_params.cb_eval != nullptr) {
-            ggml_backend_sched_set_eval_callback(sched.get(), ctx_params.cb_eval, ctx_params.cb_eval_user_data);
-        }
+        rebuild_backend_list();
+        reset_scheduler();
 
         debug_output_embeddings = std::getenv("MTMD_DEBUG_EMBEDDINGS") != nullptr;
     }
 
     ~clip_ctx() {
-        ggml_backend_free(backend);
-        if (backend != backend_cpu) {
-            ggml_backend_free(backend_cpu);
+        sched.reset();
+        if (backend != nullptr && backend != backend_cpu) {
+            ggml_backend_free(backend);
         }
+        ggml_backend_free(backend_cpu);
     }
 
     // this function is added so that we don't change too much of the existing code
@@ -3480,8 +3534,11 @@ struct clip_model_loader {
                 total_data_size += ggml_nbytes(t);
             }
 
-            // alloc memory and offload data
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+            // Allocate weights on the compute backend by default. In streamed mode,
+            // keep the canonical weights in host memory and let the scheduler stage
+            // only the tensors needed by the current graph operations.
+            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(
+                ctx_clip.stream_gpu_weights ? ctx_clip.backend_cpu : ctx_clip.backend);
             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
@@ -3643,9 +3700,22 @@ struct clip_model_loader {
         }
     }
 
+    static void assign_streamed_graph_backends(clip_ctx & ctx_clip, ggml_cgraph * gf) {
+        if (!ctx_clip.stream_gpu_weights) {
+            return;
+        }
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (ggml_backend_supports_op(ctx_clip.backend, node)) {
+                ggml_backend_sched_set_tensor_backend(ctx_clip.sched.get(), node, ctx_clip.backend);
+            }
+        }
+    }
+
     // only initialize backend buffers, but do not allocate them yet
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
         ggml_cgraph * gf = clip_get_graph_builder(&ctx_clip, batch)->build();
+        assign_streamed_graph_backends(ctx_clip, gf);
         ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
 
         ctx_clip.mem_compute.clear();
@@ -3858,6 +3928,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             if (ctx_params.warmup) {
                 loader.warmup(*ctx_vision);
             }
+            ctx_vision->release_stream_backend();
 
             // TODO: we don't support audio for Gemma 3N, but GGUF contains audio tensors
             // we can remove this check when we implement audio support for Gemma 3N
@@ -3872,6 +3943,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             if (ctx_params.warmup) {
                 loader.warmup(*ctx_audio);
             }
+            ctx_audio->release_stream_backend();
         }
 
         if (loader.has_gen_audio) {
@@ -3880,6 +3952,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             loader.load_tensors(*ctx_gen_audio);
             // TODO: fix warmup
             ctx_gen_audio->buf_compute_meta.resize(ctx_gen_audio->max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
+            ctx_gen_audio->release_stream_backend();
         }
 
     } catch (const std::exception & e) {
@@ -4285,6 +4358,15 @@ static std::vector<c2w_state_slot> list_gen_state_slots(const clip_hparams & hpa
 }
 
 bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+    if (!ctx->ensure_stream_backend()) {
+        LOG_ERR("%s: failed to initialize accelerator backend for streamed projector weights\n", __func__);
+        return false;
+    }
+    struct stream_backend_guard {
+        clip_ctx * ctx;
+        ~stream_backend_guard() { ctx->release_stream_backend(); }
+    } backend_guard{ctx};
+
     const clip_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
@@ -4307,6 +4389,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = clip_get_graph_builder(ctx, imgs, params)->build();
+    clip_model_loader::assign_streamed_graph_backends(*ctx, gf);
     ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
 
     // set inputs

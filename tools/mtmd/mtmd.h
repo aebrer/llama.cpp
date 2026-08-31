@@ -89,6 +89,7 @@ typedef bool (*mtmd_progress_callback)(float progress, void * user_data);
 
 struct mtmd_context_params {
     bool use_gpu;
+    bool stream_gpu_weights;
     bool print_timings;
     int n_threads;
     const char * image_marker; // deprecated, use media_marker instead

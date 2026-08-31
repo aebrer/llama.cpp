@@ -192,6 +192,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
     return mb;
 }
 
+bool llama_memory_hybrid_iswa::kv_stream_suspend() {
+    return mem_attn->kv_stream_suspend();
+}
+
+bool llama_memory_hybrid_iswa::kv_stream_resume() {
+    return mem_attn->kv_stream_resume();
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::state_seq_device_buffer_sizes() const {
     return mem_recr->state_seq_device_buffer_sizes();
 }

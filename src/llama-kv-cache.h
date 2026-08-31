@@ -144,6 +144,8 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    bool kv_stream_suspend() override;
+    bool kv_stream_resume() override;
 
     // state write/load
 
@@ -272,6 +274,7 @@ private:
         using feedback_fn_t = bool (*)(
             void *, uint64_t *, uint64_t *, double *, uint32_t *,
             uint32_t *, uint32_t *, uint32_t *);
+        using lifecycle_fn_t = bool (*)(void *);
         using repartition_fn_t = bool (*)(void *, uint32_t);
         using decode_layout_fn_t = bool (*)(void *, uint32_t);
         using mark_dirty_rows_fn_t = bool (*)(void *, const int64_t *, size_t);
@@ -279,6 +282,8 @@ private:
         void * runtime = nullptr;
         void (*free_fn)(void *) = nullptr;
         feedback_fn_t feedback_fn = nullptr;
+        lifecycle_fn_t suspend_fn = nullptr;
+        lifecycle_fn_t resume_fn = nullptr;
         repartition_fn_t repartition_fn = nullptr;
         decode_layout_fn_t decode_layout_fn = nullptr;
         mark_dirty_rows_fn_t mark_dirty_rows_fn = nullptr;

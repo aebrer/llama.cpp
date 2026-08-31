@@ -572,6 +572,10 @@ extern "C" {
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
+    // Temporarily release/restore the adaptive-KV CUDA staging pool. The caller
+    // must synchronize the context and must not decode while the pool is suspended.
+    LLAMA_API bool llama_kv_stream_suspend(struct llama_context * ctx);
+    LLAMA_API bool llama_kv_stream_resume (struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
