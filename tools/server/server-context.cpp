@@ -25,6 +25,10 @@
 #include <filesystem>
 #include <utility>
 #include <fstream>
+#include <list>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -702,67 +706,169 @@ struct server_slot {
     }
 };
 
+struct server_media_embedding_cache {
+    using embedding_ptr = std::shared_ptr<std::vector<float>>;
+
+    struct entry {
+        embedding_ptr embedding;
+        std::list<std::string>::iterator lru;
+    };
+
+    void set_capacity(size_t capacity) {
+        std::lock_guard<std::mutex> lock(mutex);
+        capacity_bytes = capacity;
+        used_bytes = 0;
+        entries.clear();
+        lru.clear();
+    }
+
+    embedding_ptr get(const std::string & key) {
+        if (key.empty() || capacity_bytes == 0) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = entries.find(key);
+        if (it == entries.end()) {
+            return nullptr;
+        }
+        lru.splice(lru.begin(), lru, it->second.lru);
+        return it->second.embedding;
+    }
+
+    embedding_ptr put(const std::string & key, const float * data, size_t count) {
+        if (key.empty() || data == nullptr || count == 0 ||
+                count > std::numeric_limits<size_t>::max()/sizeof(float)) {
+            return nullptr;
+        }
+        const size_t bytes = count*sizeof(float);
+        if (capacity_bytes == 0 || bytes > capacity_bytes) {
+            return nullptr;
+        }
+
+        auto embedding = std::make_shared<std::vector<float>>(data, data + count);
+        std::lock_guard<std::mutex> lock(mutex);
+
+        if (const auto old = entries.find(key); old != entries.end()) {
+            used_bytes -= old->second.embedding->size()*sizeof(float);
+            lru.erase(old->second.lru);
+            entries.erase(old);
+        }
+        while (!lru.empty() && used_bytes + bytes > capacity_bytes) {
+            const std::string & victim = lru.back();
+            const auto it = entries.find(victim);
+            GGML_ASSERT(it != entries.end());
+            used_bytes -= it->second.embedding->size()*sizeof(float);
+            entries.erase(it);
+            lru.pop_back();
+        }
+
+        lru.push_front(key);
+        entries.emplace(key, entry{embedding, lru.begin()});
+        used_bytes += bytes;
+        return embedding;
+    }
+
+private:
+    std::mutex mutex;
+    size_t capacity_bytes = 0;
+    size_t used_bytes = 0;
+    std::list<std::string> lru;
+    std::unordered_map<std::string, entry> entries;
+};
+
 // returns 0 on success
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(
+        const server_slot & slot,
+        mtmd::batch_ptr & mbatch,
+        server_media_embedding_cache * cache,
+        size_t idx,
+        size_t & n_tokens_out) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
-    int32_t res = 0;
+    const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk.get());
+    const size_t n_embd = llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+    if (n_tokens > std::numeric_limits<size_t>::max()/n_embd) {
+        SLT_ERR(slot, "media embedding size overflow, idx = %zu\n", idx);
+        return -1;
+    }
+    const size_t n_values = n_tokens*n_embd;
 
-    auto try_decode = [&]() -> int32_t {
-        if (mbatch) {
-            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
-            if (embd) {
-                void * cb_data = slot.spec;
-                static auto cb = [](llama_batch batch, void * user_data) {
-                    common_speculative * spec = static_cast<common_speculative *>(user_data);
-                    if (!common_speculative_process(spec, batch)) {
-                        return 1;
-                    }
-                    return 0;
-                };
+    std::string cache_key;
+    const char * chunk_id = mtmd_input_chunk_get_id(chunk.get());
+    if (cache && chunk_id && chunk_id[0] != '\0') {
+        cache_key = std::to_string(int(mtmd_input_chunk_get_type(chunk.get()))) + ":" +
+            chunk_id + ":" + std::to_string(n_tokens);
+    }
 
-                llama_pos new_n_past; // unused for now
-                res = mtmd_helper_decode_image_chunk(
-                    mctx,
-                    slot.ctx_tgt,
-                    chunk.get(),
-                    embd,
-                    slot.prompt.tokens.pos_next(),
-                    slot.id,
-                    llama_n_batch(slot.ctx_tgt),
-                    &new_n_past,
-                    cb,
-                    cb_data
-                );
-                if (res != 0) {
-                    SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
-                    return -1;
-                }
-                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
-                return 0; // success
+    auto decode_embeddings = [&](float * embd) -> int32_t {
+        void * cb_data = slot.spec;
+        static auto cb = [](llama_batch batch, void * user_data) {
+            common_speculative * spec = static_cast<common_speculative *>(user_data);
+            if (!common_speculative_process(spec, batch)) {
+                return 1;
             }
+            return 0;
+        };
+
+        llama_pos new_n_past; // unused for now
+        const int32_t res = mtmd_helper_decode_image_chunk(
+            mctx,
+            slot.ctx_tgt,
+            chunk.get(),
+            embd,
+            slot.prompt.tokens.pos_next(),
+            slot.id,
+            llama_n_batch(slot.ctx_tgt),
+            &new_n_past,
+            cb,
+            cb_data
+        );
+        if (res != 0) {
+            SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
+            return -1;
         }
-        return 1; // (non-error) need to create & encode batch
+        n_tokens_out = n_tokens;
+        return 0;
     };
 
-    // if the batch is already exist, try searching & encode
-    res = try_decode();
-    if (res == 0) {
-        return 0;
+    if (cache) {
+        auto cached = cache->get(cache_key);
+        if (cached && cached->size() == n_values) {
+            SLT_INF(slot, "media embedding cache hit, idx = %zu, n_tokens = %zu\n", idx, n_tokens);
+            return decode_embeddings(cached->data());
+        }
     }
-    if (res < 0) {
-        // fatal error
+
+    auto try_decode = [&]() -> int32_t {
+        if (!mbatch) {
+            return 1; // (non-error) need to create and encode a batch
+        }
+        float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+        if (!embd) {
+            return 1;
+        }
+        if (cache) {
+            auto stored = cache->put(cache_key, embd, n_values);
+            if (stored) {
+                SLT_DBG(slot, "stored media embedding cache entry, idx = %zu, n_tokens = %zu\n", idx, n_tokens);
+                return decode_embeddings(stored->data());
+            }
+        }
+        return decode_embeddings(embd);
+    };
+
+    // If an existing multimodal batch contains this chunk, decode it directly.
+    int32_t res = try_decode();
+    if (res <= 0) {
         return res;
     }
 
-    // otherwise, the batch is either uninitialized or is used up
-    // we need to create & encode a new batch
     mbatch.reset(mtmd_batch_init(mctx));
     res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
@@ -870,6 +976,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    server_media_embedding_cache media_embedding_cache;
 
     server_metrics metrics;
 
@@ -964,6 +1071,10 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (!is_resume) {
+            media_embedding_cache.set_capacity(
+                size_t(params_base.mtmd_embedding_cache_mib)*1024ULL*1024ULL);
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -3511,7 +3622,8 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            res = process_mtmd_chunk(
+                                slot, slot.mbatch, &media_embedding_cache, cur_token_idx, n_tokens_out);
                         });
 
                         if (res != 0) {

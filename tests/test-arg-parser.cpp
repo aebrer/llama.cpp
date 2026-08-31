@@ -228,6 +228,16 @@ static void test(void) {
     assert(params.speculative.draft.adaptive);
 
     {
+        common_params params_server;
+        argv = {"binary_name", "--mtmd-embedding-cache-mib", "512"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_server, LLAMA_EXAMPLE_SERVER));
+        assert(params_server.mtmd_embedding_cache_mib == 512);
+
+        argv = {"binary_name", "--mtmd-embedding-cache-mib=-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_server, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
         common_params params_mtp;
         argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5", "--spec-mtp-cr-depth", "1"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtp, LLAMA_EXAMPLE_SPECULATIVE));

@@ -604,6 +604,7 @@ struct common_params {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
+    int mtmd_embedding_cache_mib = 0;
 
     // finetune
     struct lr_opt lr;

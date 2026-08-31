@@ -2638,6 +2638,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mtmd_batch_max_tokens = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_BATCH_MAX_TOKENS"));
+    add_opt(common_arg(
+        {"--mtmd-embedding-cache-mib"}, "N",
+        string_format("maximum process-local media embedding cache size in MiB (default: %d, disabled)", params.mtmd_embedding_cache_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--mtmd-embedding-cache-mib must be non-negative");
+            }
+            params.mtmd_embedding_cache_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_EMBEDDING_CACHE_MIB"));
     if (params.is_gen_docs || llama_supports_rpc()) {
         add_opt(common_arg(
             {"--rpc"}, "SERVERS",
