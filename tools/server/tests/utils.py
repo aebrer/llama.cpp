@@ -99,6 +99,10 @@ class ServerProcess:
     spec_type: str | None = None
     spec_draft_n_min: int | None = None
     spec_draft_n_max: int | None = None
+    spec_mtp_cr_depth: int | None = None
+    spec_draft_ctx_size: int | None = None
+    spec_draft_ubatch_size: int | None = None
+    spec_draft_adaptive: bool = False
     no_ui: bool | None = None
     jinja: bool | None = None
     reasoning_format: Literal['deepseek', 'none', 'nothink'] | None = None
@@ -245,6 +249,14 @@ class ServerProcess:
             server_args.extend(["--spec-draft-n-max", self.spec_draft_n_max])
         if self.spec_draft_n_min:
             server_args.extend(["--spec-draft-n-min", self.spec_draft_n_min])
+        if self.spec_mtp_cr_depth:
+            server_args.extend(["--spec-mtp-cr-depth", self.spec_mtp_cr_depth])
+        if self.spec_draft_ctx_size:
+            server_args.extend(["--spec-draft-ctx-size", self.spec_draft_ctx_size])
+        if self.spec_draft_ubatch_size:
+            server_args.extend(["--spec-draft-ubatch-size", self.spec_draft_ubatch_size])
+        if self.spec_draft_adaptive:
+            server_args.append("--spec-draft-adaptive")
         if self.no_ui:
             server_args.append("--no-ui")
         if self.no_models_autoload:

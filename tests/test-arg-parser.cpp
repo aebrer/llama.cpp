@@ -3,6 +3,7 @@
 #include "download.h"
 #include "llama.h"
 #include "speculative.h"
+#include "ggml-backend.h"
 
 #include <limits>
 #include <string>
@@ -221,6 +222,106 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
     assert(params.speculative.draft.n_ctx == 40960);
     assert(params.speculative.draft.n_ubatch == 128);
+
+    argv = {"binary_name", "--spec-draft-adaptive"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+    assert(params.speculative.draft.adaptive);
+
+    {
+        common_params params_mtp;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5", "--spec-mtp-cr-depth", "1"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtp, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(params_mtp.speculative.draft.n_max == 5);
+        assert(params_mtp.speculative.draft.n_rs_seq == 1);
+        params_mtp.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        assert(params_mtp.speculative.need_n_rs_seq() == 1);
+        params_mtp.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3);
+        assert(params_mtp.speculative.need_n_rs_seq() == 5);
+    }
+
+    {
+        common_params params_mtp;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtp, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(params_mtp.speculative.draft.n_rs_seq == -1);
+        params_mtp.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        assert(params_mtp.speculative.need_n_rs_seq() == 5);
+    }
+
+    {
+        common_params params_mtp;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-mtp-cr-depth", "1", "--spec-draft-n-max", "5"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtp, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(params_mtp.speculative.draft.n_rs_seq == 1);
+    }
+
+    {
+        common_params params_mtp;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5", "--spec-mtp-cr-depth", "0"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtp, LLAMA_EXAMPLE_SPECULATIVE));
+    }
+
+    {
+        common_params params_mtp;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5", "--spec-mtp-cr-depth=-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtp, LLAMA_EXAMPLE_SPECULATIVE));
+    }
+
+    {
+        common_params params_mtp;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-mtp-cr-depth", "6", "--spec-draft-n-max", "5"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params_mtp, LLAMA_EXAMPLE_SPECULATIVE));
+    }
+
+    {
+        printf("test-arg-parser: test recurrent checkpoint reservation inputs\n\n");
+
+        common_params fit_params;
+        assert(fit_params.fit_params);
+        assert(fit_params.fit_params_target.size() == llama_max_devices());
+        for (const size_t target : fit_params.fit_params_target) {
+            assert(target == 1024 * 1024 * 1024ULL);
+        }
+
+        argv = {"binary_name", "-m", "abc.gguf", "--fit", "off", "--split-mode", "none", "--main-gpu", "1",
+                "--fit-target", "256,64", "--tensor-split", "3,1"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), fit_params, LLAMA_EXAMPLE_COMMON));
+        assert(!fit_params.fit_params);
+        assert(fit_params.split_mode == LLAMA_SPLIT_MODE_NONE);
+        assert(fit_params.main_gpu == 1);
+        assert(fit_params.fit_params_target[0] == 256 * 1024 * 1024ULL);
+        assert(fit_params.fit_params_target[1] == 64 * 1024 * 1024ULL);
+        assert(fit_params.tensor_split[0] == 3.0f);
+        assert(fit_params.tensor_split[1] == 1.0f);
+
+        auto checkpoint_reservation_needed = [](const common_params & p) {
+            return p.speculative.need_n_rs_seq() < static_cast<uint32_t>(p.speculative.draft.n_max);
+        };
+
+        common_params mtp_full;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_full, LLAMA_EXAMPLE_SPECULATIVE));
+        mtp_full.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        assert(mtp_full.speculative.need_n_rs_seq() == 5);
+        assert(!checkpoint_reservation_needed(mtp_full));
+
+        common_params mtp_reduced;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5", "--spec-mtp-cr-depth", "2"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_reduced, LLAMA_EXAMPLE_SPECULATIVE));
+        mtp_reduced.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        assert(mtp_reduced.speculative.need_n_rs_seq() == 2);
+        assert(checkpoint_reservation_needed(mtp_reduced));
+
+        common_params mtp_with_other_rs;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "5", "--spec-mtp-cr-depth", "2"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_with_other_rs, LLAMA_EXAMPLE_SPECULATIVE));
+        mtp_with_other_rs.speculative.types = {
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
+            COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,
+        };
+        assert(mtp_with_other_rs.speculative.need_n_rs_seq() == 5);
+        assert(!checkpoint_reservation_needed(mtp_with_other_rs));
+    }
 
     argv = {"binary_name", "-lm", "none"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
