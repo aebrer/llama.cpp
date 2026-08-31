@@ -3860,7 +3860,9 @@ private:
                 return;
             }
 
-            if (slot.can_speculate() && !slot.spec_draft.empty()) {
+            // Finish any draft already decoded by the target even if accepting it moves
+            // the slot across the shorter draft-context boundary.
+            if (!slot.spec_draft.empty() && !slot.spec_i_batch.empty()) {
                 return; // sample using speculative decoding
             }
 
@@ -3913,7 +3915,9 @@ private:
 
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+            // can_speculate() governs creation of the next draft. A draft that the target
+            // already decoded must still be accepted and cleared after crossing the cap.
+            if (slot.state != SLOT_STATE_GENERATING ||
                     slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
                 return;
             }
